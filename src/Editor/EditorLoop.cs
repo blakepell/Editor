@@ -7,6 +7,8 @@
 using NEdit.Commands;
 using NEdit.Memory;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
+using System.Text;
 
 namespace NEdit.Editor
 {
@@ -29,6 +31,13 @@ namespace NEdit.Editor
         /// does not re-read bytes on every grep keypress.
         /// </summary>
         private static readonly Dictionary<string, bool> BinaryFileCache = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// The time to wait for more queued input during a key burst before painting, so a paste
+        /// that the terminal delivers in several chunks renders once at the end.
+        /// </summary>
+        private const int PasteGraceMilliseconds = 15;
+
         private readonly EditorSession _session;
         private readonly Renderer _renderer;
         private readonly AppSettings _appSettings;
@@ -78,14 +87,131 @@ namespace NEdit.Editor
                     break;
                 }
 
-                ConsoleKeyInfo key = _session.Console.ReadKey();
-                HandleKey(key);
+                ProcessInputBurst(_session.Console.ReadKey());
                 _session.EnsureCursorVisible();
                 _renderer.Render(_session);
                 lastSize = _session.Console.Size;
             }
 
             _session.EndTypingGroup();
+        }
+
+        /// <summary>
+        /// Processes a key and every key already queued behind it before the next render.
+        /// </summary>
+        /// <param name="first">The key that started the burst.</param>
+        /// <remarks>
+        /// Terminals deliver pasted text as a rapid stream of individual key events. Plain text keys
+        /// (printable characters, Enter, and Tab after the first character) are accumulated and inserted
+        /// as a single edit, so a large paste costs one document insertion, one undo record, and one
+        /// screen paint instead of one of each per character.
+        /// </remarks>
+        private void ProcessInputBurst(ConsoleKeyInfo first)
+        {
+            var text = new StringBuilder();
+            ConsoleKeyInfo? pending = first;
+            int processed = 0;
+
+            while (pending is { } key)
+            {
+                pending = null;
+                processed++;
+
+                if (_chordPrefix is null && TryGetTextInput(key, text.Length > 0, out string? value))
+                {
+                    text.Append(value);
+                }
+                else
+                {
+                    FlushTextInput(text);
+                    HandleKey(key);
+                }
+
+                if (_session.Running && TryReadQueuedKey(processed > 1, out ConsoleKeyInfo next))
+                {
+                    pending = next;
+                }
+            }
+
+            FlushTextInput(text);
+        }
+
+        /// <summary>
+        /// Inserts accumulated burst text into the document and clears the accumulator.
+        /// </summary>
+        /// <param name="text">The accumulated text.</param>
+        private void FlushTextInput(StringBuilder text)
+        {
+            if (text.Length == 0)
+            {
+                return;
+            }
+
+            _session.ClearStatus();
+            _session.InsertTypedText(text.ToString());
+            text.Clear();
+        }
+
+        /// <summary>
+        /// Reads the next queued key, waiting briefly during a burst so a paste that arrives in
+        /// several chunks is still painted once at the end.
+        /// </summary>
+        /// <param name="inBurst"><see langword="true" /> when more than one key has been processed in this burst.</param>
+        /// <param name="key">The key that was read.</param>
+        /// <returns><see langword="true" /> if a key was read; otherwise, <see langword="false" />.</returns>
+        private bool TryReadQueuedKey(bool inBurst, out ConsoleKeyInfo key)
+        {
+            if (!_session.Console.KeyAvailable && inBurst)
+            {
+                long deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * PasteGraceMilliseconds / 1000;
+                while (!_session.Console.KeyAvailable && Stopwatch.GetTimestamp() < deadline)
+                {
+                    Thread.Sleep(1);
+                }
+            }
+
+            if (_session.Console.KeyAvailable)
+            {
+                key = _session.Console.ReadKey();
+                return true;
+            }
+
+            key = default;
+            return false;
+        }
+
+        /// <summary>
+        /// Determines whether a key is plain text input that can be batched with neighboring keys.
+        /// </summary>
+        /// <param name="key">The key to inspect.</param>
+        /// <param name="midBurst"><see langword="true" /> when text has already been accumulated.</param>
+        /// <param name="value">The text the key contributes.</param>
+        /// <returns><see langword="true" /> if the key is batchable text; otherwise, <see langword="false" />.</returns>
+        private bool TryGetTextInput(ConsoleKeyInfo key, bool midBurst, [NotNullWhen(true)] out string? value)
+        {
+            value = null;
+
+            if (key.Key is ConsoleKey.Enter)
+            {
+                // Keep '\r' and '\n' distinct so a pasted CRLF pair collapses into one line break on insert.
+                value = key.KeyChar == '\n' ? "\n" : "\r";
+                return true;
+            }
+
+            // A leading Tab may indent a multi-line selection, so only batch it after text has started.
+            if (key.Key is ConsoleKey.Tab && midBurst && (key.Modifiers & ConsoleModifiers.Shift) == 0)
+            {
+                value = new string(' ', _session.Options.TabSize);
+                return true;
+            }
+
+            if ((key.Modifiers & (ConsoleModifiers.Control | ConsoleModifiers.Alt)) == 0 && !char.IsControl(key.KeyChar))
+            {
+                value = key.KeyChar.ToString();
+                return true;
+            }
+
+            return false;
         }
 
         private void HandleKey(ConsoleKeyInfo key)

@@ -674,6 +674,44 @@ namespace NEdit.Editor
         }
 
         /// <summary>
+        /// Inserts a run of keyboard input, such as a terminal paste, as a single edit.
+        /// </summary>
+        /// <param name="text">The typed text. Line breaks may be <c>\r</c>, <c>\n</c>, or <c>\r\n</c>.</param>
+        /// <remarks>
+        /// Text without line breaks joins the current typing undo group, exactly like
+        /// <see cref="InsertPrintable"/>; text with line breaks becomes one undo record.
+        /// </remarks>
+        public void InsertTypedText(string text)
+        {
+            if (text.Length == 0)
+            {
+                return;
+            }
+
+            if (text.AsSpan().IndexOfAny('\r', '\n') >= 0)
+            {
+                InsertText(text);
+                return;
+            }
+
+            if (IsReadOnly)
+            {
+                ReadOnlyWarning();
+                return;
+            }
+
+            if (_typingBefore is null)
+            {
+                _typingBefore = Snapshot();
+                _typingCursorBefore = Cursor;
+            }
+
+            DeleteSelectionWithoutUndo();
+            Cursor = Document.InsertText(Cursor, text);
+            Document.Modified = true;
+        }
+
+        /// <summary>
         /// Inserts text at the cursor.
         /// </summary>
         /// <param name="text">The text to insert.</param>
